@@ -2,6 +2,8 @@
 このファイルは、固定の文字列や数値などのデータを変数として一括管理するファイルです。
 """
 
+import os
+
 ############################################################
 # ライブラリの読み込み
 ############################################################
@@ -18,8 +20,8 @@ from langchain_community.document_loaders import PyMuPDFLoader, Docx2txtLoader, 
 APP_NAME = "問い合わせ対応自動化AIエージェント"
 CHAT_INPUT_HELPER_TEXT = "こちらからメッセージを送信してください。"
 APP_BOOT_MESSAGE = "アプリが起動されました。"
-USER_ICON_FILE_PATH = "./images/user_icon.jpg"
-AI_ICON_FILE_PATH = "./images/ai_icon.jpg"
+USER_ICON_FILE_PATH = "./images/user_icon.jpg" if os.path.exists("./images/user_icon.jpg") else "👤"
+AI_ICON_FILE_PATH = "./images/ai_icon.jpg" if os.path.exists("./images/ai_icon.jpg") else "🤖"
 WARNING_ICON = ":material/warning:"
 ERROR_ICON = ":material/error:"
 SPINNER_TEXT = "回答生成中..."
