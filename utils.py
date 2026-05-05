@@ -6,12 +6,16 @@
 # ライブラリの読み込み
 ############################################################
 import os
-from dotenv import load_dotenv
-import streamlit as st
+import base64
+import datetime
 import logging
+import re
 import sys
 import unicodedata
-from langchain_community.document_loaders import PyMuPDFLoader, Docx2txtLoader
+from email.mime.text import MIMEText
+
+from dotenv import load_dotenv
+import streamlit as st
 from langchain.text_splitter import CharacterTextSplitter
 from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder, PromptTemplate
 from langchain.schema import HumanMessage, AIMessage
@@ -20,17 +24,15 @@ from langchain_community.vectorstores import Chroma
 from langchain.chains import create_history_aware_retriever, create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
 from langchain_community.callbacks.streamlit import StreamlitCallbackHandler
-from typing import List
 from sudachipy import tokenizer, dictionary
-from langchain_community.agent_toolkits import SlackToolkit
-from langchain.agents import AgentType, initialize_agent
 from langchain_community.document_loaders.csv_loader import CSVLoader
 from langchain_community.retrievers import BM25Retriever
 from langchain.retrievers import EnsembleRetriever
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
 from docx import Document
 from langchain.output_parsers import CommaSeparatedListOutputParser
-from langchain import LLMChain
-import datetime
 import constants as ct
 
 
@@ -264,9 +266,9 @@ def execute_agent_or_chain(chat_message):
     return response
 
 
-def notice_slack(chat_message):
+def notice_gmail(chat_message):
     """
-    問い合わせ内容のSlackへの通知
+    問い合わせ内容のGmail送信
 
     Args:
         chat_message: ユーザーメッセージ
@@ -274,15 +276,7 @@ def notice_slack(chat_message):
     Returns:
         問い合わせサンクスメッセージ
     """
-
-    # Slack通知用のAgent Executorを作成
-    toolkit = SlackToolkit()
-    tools = toolkit.get_tools()
-    agent_executor = initialize_agent(
-        llm=st.session_state.llm,
-        tools=tools,
-        agent=AgentType.STRUCTURED_CHAT_ZERO_SHOT_REACT_DESCRIPTION
-    )
+    validate_gmail_settings()
 
     # 担当者割り振りに使う用の「従業員情報」と「問い合わせ対応履歴」の読み込み
     loader = CSVLoader(ct.EMPLOYEE_FILE_PATH, encoding=ct.CSV_ENCODING)
@@ -342,12 +336,18 @@ def notice_slack(chat_message):
 
     # 問い合わせ内容と関連性が高い従業員情報を、IDで照合して取得
     target_employees = get_target_employees(employees, employee_ids)
+
+    if not target_employees:
+        raise ValueError("問い合わせ内容に対応する担当者候補を特定できませんでした。")
     
-    # 問い合わせ内容と関連性が高い従業員情報の中から、SlackIDのみを抽出
-    slack_ids = get_slack_ids(target_employees)
+    # 問い合わせ内容と関連性が高い従業員情報の中から、メールアドレスのみを抽出
+    email_addresses = get_email_addresses(target_employees)
+
+    if not email_addresses:
+        raise ValueError("担当者のメールアドレスが未設定です。従業員情報.csvを確認してください。")
     
-    # 抽出したSlackIDの連結テキストを生成
-    slack_id_text = create_slack_id_text(slack_ids)
+    # 抽出したメールアドレスの連結テキストを生成
+    recipient_text = create_recipient_text(email_addresses)
     
     # プロンプトに埋め込むための（問い合わせ内容と関連性が高い）従業員情報テキストを取得
     context = get_context(target_employees)
@@ -355,22 +355,26 @@ def notice_slack(chat_message):
     # 現在日時を取得
     now_datetime = get_datetime()
 
-    # Slack通知用のプロンプト生成
+    # Gmail通知用のプロンプト生成
     prompt = PromptTemplate(
-        input_variables=["slack_id_text", "query", "context", "now_datetime"],
-        template=ct.SYSTEM_PROMPT_NOTICE_SLACK,
+        input_variables=["recipient_text", "query", "context", "now_datetime"],
+        template=ct.SYSTEM_PROMPT_NOTICE_GMAIL,
     )
-    prompt_message = prompt.format(slack_id_text=slack_id_text, query=chat_message, context=context, now_datetime=now_datetime)
+    prompt_message = prompt.format(recipient_text=recipient_text, query=chat_message, context=context, now_datetime=now_datetime)
 
-    # Slack通知の実行
-    agent_executor.invoke({"input": prompt_message})
+    # Gmail送信用の件名と本文を生成
+    email_draft = st.session_state.llm.invoke(prompt_message).content
+    subject, body = parse_email_draft(email_draft, chat_message, now_datetime)
+
+    # Gmail送信の実行
+    send_gmail_message(subject, body, email_addresses)
 
     return ct.CONTACT_THANKS_MESSAGE
 
 
 def adjust_reference_data(docs, docs_history):
     """
-    Slack通知用の参照先データの整形
+    Gmail通知用の参照先データの整形
 
     Args:
         docs: 従業員情報ファイルの読み込みデータ
@@ -449,45 +453,129 @@ def get_target_employees(employees, employee_ids):
     return target_employees
 
 
-def get_slack_ids(target_employees):
+def get_email_addresses(target_employees):
     """
-    SlackIDの一覧を取得
+    メールアドレスの一覧を取得
 
     Args:
         target_employees: 問い合わせ内容と関連性が高い従業員情報一覧
 
     Returns:
-        SlackIDの一覧
+        メールアドレスの一覧
     """
 
-    target_text = "SlackID"
-    slack_ids = []
+    target_text = "メールアドレス"
+    email_addresses = []
     for employee in target_employees:
         num = employee.page_content.find(target_text)
-        slack_id = employee.page_content[num+len(target_text)+2:].split("\n")[0]
-        slack_ids.append(slack_id)
+        if num == -1:
+            continue
+        email_address = employee.page_content[num+len(target_text)+2:].split("\n")[0].strip()
+        if email_address:
+            email_addresses.append(email_address)
     
-    return slack_ids
+    return email_addresses
 
 
-def create_slack_id_text(slack_ids):
+def create_recipient_text(email_addresses):
     """
-    SlackIDの一覧を取得
+    送信先メールアドレスの一覧を取得
 
     Args:
-        slack_ids: SlackIDの一覧
+        email_addresses: メールアドレスの一覧
 
     Returns:
-        SlackIDを「と」で繋いだテキスト
+        メールアドレスを「と」で繋いだテキスト
     """
-    slack_id_text = ""
-    for i, id in enumerate(slack_ids):
-        slack_id_text += f"「{id}」"
-        # 最後のSlackID以外、連結後に「と」を追加
-        if not i == len(slack_ids)-1:
-            slack_id_text += "と"
+    recipient_text = ""
+    for i, email_address in enumerate(email_addresses):
+        recipient_text += f"「{email_address}」"
+        if not i == len(email_addresses)-1:
+            recipient_text += "と"
     
-    return slack_id_text
+    return recipient_text
+
+
+def validate_gmail_settings():
+    """
+    Gmail API送信に必要な設定の検証
+    """
+
+    required_env_vars = [
+        "GMAIL_CLIENT_ID",
+        "GMAIL_CLIENT_SECRET",
+        "GMAIL_REFRESH_TOKEN",
+        "GMAIL_SENDER_EMAIL",
+    ]
+    missing_keys = [key for key in required_env_vars if not os.getenv(key, "").strip()]
+    if missing_keys:
+        raise ValueError(f"Gmail API設定が不足しています: {', '.join(missing_keys)}")
+
+
+def parse_email_draft(email_draft, chat_message, now_datetime):
+    """
+    LLMが生成したメール文面から件名と本文を抽出
+    """
+
+    subject_match = re.search(r"件名[：:]\s*(.+)", email_draft)
+    body_match = re.search(r"本文[：:]\s*([\s\S]+)", email_draft)
+
+    if subject_match and body_match:
+        subject = subject_match.group(1).strip()
+        body = body_match.group(1).strip()
+        if subject and body:
+            return subject, body
+
+    fallback_subject = f"顧客問い合わせ対応依頼 {now_datetime}"
+    fallback_body = "\n".join([
+        "こちらは顧客問い合わせに対しての担当者割り振りと回答・対応案の提示を自動で行うAIアシスタントです。",
+        "担当者は問い合わせ内容を確認し、対応してください。",
+        "",
+        "【問い合わせ情報】",
+        f"・問い合わせ内容: {chat_message}",
+        f"・日時: {now_datetime}",
+    ])
+
+    return fallback_subject, fallback_body
+
+
+def build_gmail_service():
+    """
+    Gmail APIクライアントの生成
+    """
+
+    credentials = Credentials(
+        token=None,
+        refresh_token=os.getenv("GMAIL_REFRESH_TOKEN", "").strip(),
+        token_uri=os.getenv("GMAIL_TOKEN_URI", "https://oauth2.googleapis.com/token"),
+        client_id=os.getenv("GMAIL_CLIENT_ID", "").strip(),
+        client_secret=os.getenv("GMAIL_CLIENT_SECRET", "").strip(),
+        scopes=["https://www.googleapis.com/auth/gmail.send"],
+    )
+    credentials.refresh(Request())
+
+    return build("gmail", "v1", credentials=credentials)
+
+
+def send_gmail_message(subject, body, email_addresses):
+    """
+    Gmail APIでメール送信
+    """
+
+    service = build_gmail_service()
+    sender_email = os.getenv("GMAIL_SENDER_EMAIL", "").strip()
+    gmail_user_id = os.getenv("GMAIL_USER_ID", "me").strip() or "me"
+
+    message = MIMEText(body, _subtype="plain", _charset="utf-8")
+    message["To"] = ", ".join(email_addresses)
+    message["From"] = sender_email
+    message["Subject"] = subject
+
+    encoded_message = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    service.users().messages().send(
+        userId=gmail_user_id,
+        body={"raw": encoded_message}
+    ).execute()
 
 
 def get_context(docs):

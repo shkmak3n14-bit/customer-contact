@@ -121,8 +121,6 @@ def initialize_agent_executor():
     st.session_state.company_doc_chain = utils.create_rag_chain(ct.DB_COMPANY_PATH)
     st.session_state.rag_chain = utils.create_rag_chain(ct.DB_ALL_PATH)
 
-    # Web検索用のToolを設定するためのオブジェクトを用意
-    search = SerpAPIWrapper()
     # Agent Executorに渡すTool一覧を用意
     tools = [
         # 会社に関するデータ検索用のTool
@@ -142,14 +140,22 @@ def initialize_agent_executor():
             name=ct.SEARCH_CUSTOMER_COMMUNICATION_INFO_TOOL_NAME,
             func=utils.run_customer_doc_chain,
             description=ct.SEARCH_CUSTOMER_COMMUNICATION_INFO_TOOL_DESCRIPTION
-        ),
-        # Web検索用のTool
-        Tool(
-            name = ct.SEARCH_WEB_INFO_TOOL_NAME,
-            func=search.run,
-            description=ct.SEARCH_WEB_INFO_TOOL_DESCRIPTION
         )
     ]
+
+    serpapi_api_key = os.getenv("SERPAPI_API_KEY", "").strip()
+    if serpapi_api_key:
+        # Web検索用のTool
+        search = SerpAPIWrapper()
+        tools.append(
+            Tool(
+                name=ct.SEARCH_WEB_INFO_TOOL_NAME,
+                func=search.run,
+                description=ct.SEARCH_WEB_INFO_TOOL_DESCRIPTION
+            )
+        )
+    else:
+        logger.warning("SERPAPI_API_KEYが未設定のため、Web検索Toolを無効化して起動します。")
 
     # Agent Executorの作成
     st.session_state.agent_executor = initialize_agent(
